@@ -411,6 +411,14 @@ let AUTH_TOKEN=localStorage.getItem('fp_token')||'';
 
 function normalizeMatchRow(m){
   if(!m) return m;
+  // python app.py sends flat fields; reshape them to the Netlify form used below.
+  if(!m.odds&&m.best_home_odds!=null){
+    m={...m,leagueName:m.league_name,
+      odds:{home:m.best_home_odds,draw:m.best_draw_odds,away:m.best_away_odds},
+      bks:{home:m.best_home_bk,draw:m.best_draw_bk,away:m.best_away_bk},
+      probs:{H:m.pH,D:m.pD,A:m.pA,O25:m.pO25},
+      xg:{home:m.xg_home,away:m.xg_away}};
+  }
   const t=m.time||m.kickoff;
   const hasPriced=!!(m.odds && m.odds.home>0.01);
   const modelReady=hasPriced && m.probs!=null && typeof m.probs.H==='number' && m.xg && m.xg.home!=null && m.xg.away!=null;
@@ -499,7 +507,10 @@ async function parseApiBody(r){
     throw new Error('Session expired. Please sign in again.');
   }
   if(!t||t.trimStart().startsWith('<'))throw new Error('Server returned HTML instead of JSON (missing API route).');
-  try{return JSON.parse(t);}catch(e){throw new Error('Invalid JSON from server');}
+  let d;
+  try{d=JSON.parse(t);}catch(e){throw new Error('Invalid JSON from server');}
+  if(!r.ok)throw Object.assign(new Error(d.error||`Request failed (${r.status})`),{status:r.status});
+  return d;
 }
 function authHeaders(extra={}){
   return AUTH_TOKEN?{...extra,Authorization:`Bearer ${AUTH_TOKEN}`}:{...extra};
@@ -787,7 +798,8 @@ async function calcK(){
   const b=parseFloat(document.getElementById('kb').value);
   const f=parseFloat(document.getElementById('kf').value);
   if(!p||!o||!b) return;
-  let r=await get(`/api/kelly?prob=${p}&odds=${o}&bankroll=${b}&fraction=${f}`).catch(()=>null);
+  let r=await get(`/api/kelly?prob=${p}&odds=${o}&bankroll=${b}&fraction=${f}`).catch(e=>e.status===400?{invalid:true}:null);
+  if(r&&r.invalid){['kr-s','kr-ev','kr-be'].forEach(id=>document.getElementById(id).textContent='—');return;}
   if(!r||r.error)r=kellyClient(p,o,b,f);
   document.getElementById('kr-s').textContent='£'+r.stake.toFixed(2);
   document.getElementById('kr-ev').textContent=(r.ev_pct>=0?'+':'')+r.ev_pct.toFixed(1)+'%';
@@ -893,7 +905,7 @@ function triggerRun(){
     const d=JSON.parse(e.data);
     if(d.type==='log') log(d.msg,d.level==='warn'?'':'');
     if(d.type==='match_count') document.getElementById('dm-m').textContent=d.count;
-    if(d.type==='matches'){S.matches=d.data;renderMatches();renderUpcoming();}
+    if(d.type==='matches'){S.matches=d.data.map(normalizeMatchRow);renderMatches();renderUpcoming();}
     if(d.type==='picks'){S.picks=d.data;document.getElementById('dm-p').textContent=d.data.length;document.getElementById('nb-picks').textContent=d.data.length;renderPicks();renderTopPicks();}
     if(d.type==='accumulators'){S.accas=d.data;const ta=Object.values(d.data).reduce((a,v)=>a+v.length,0);document.getElementById('dm-a').textContent=ta;renderAccas();}
     if(d.type==='done'||d.type==='error'){
@@ -904,7 +916,7 @@ function triggerRun(){
       document.getElementById('run-btn').disabled=false;document.getElementById('run-btn').textContent='▶ Run Analysis';S.running=false;es.close();
     }
   };
-  es.onerror=()=>{clearInterval(tick);S.running=false;document.getElementById('run-btn').disabled=false;document.getElementById('run-btn').textContent='▶ Run Analysis';es.close();post('/api/refresh').then(()=>setTimeout(loadAll,3000));};
+  es.onerror=()=>{clearInterval(tick);S.running=false;document.getElementById('run-btn').disabled=false;document.getElementById('run-btn').textContent='▶ Run Analysis';es.close();post('/api/refresh').catch(()=>{}).then(()=>setTimeout(loadAll,3000));};
 }
 
 async function runPrep(){
@@ -937,6 +949,7 @@ function hideAuthOverlay(){
 async function loadPublicSummary(){
   try{
     const r=await fetch('/api/public/summary');
+    if(!r.ok)return;
     const d=await r.json();
     document.getElementById('pub-matches').textContent=`Matches: ${d.totals?.matches??0}`;
     document.getElementById('pub-picks').textContent=`Picks: ${d.totals?.picks??0}`;

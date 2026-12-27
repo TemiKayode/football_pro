@@ -108,6 +108,10 @@ exports.handler = async (event) => {
     headers: event.headers || {},
     queryStringParameters: { public: publicMode ? "1" : "0" },
   });
+  // A failed matches call must not look like "no value picks today".
+  if (matchResp.statusCode !== 200) {
+    return { statusCode: matchResp.statusCode, headers, body: matchResp.body };
+  }
   const matchData = JSON.parse(matchResp.body);
   const matches = matchData.matches || [];
 

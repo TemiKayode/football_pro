@@ -4,6 +4,8 @@ const { handler: picksHandler } = require("./picks");
 exports.handler = async () => {
   const m = await matchesHandler({ httpMethod: "GET", headers: {}, queryStringParameters: { public: "1" } });
   const p = await picksHandler({ httpMethod: "GET", headers: {}, queryStringParameters: { public: "1" } });
+  const failed = [m, p].find((r) => r.statusCode !== 200);
+  if (failed) return { statusCode: failed.statusCode, headers: failed.headers, body: failed.body };
   const mBody = JSON.parse(m.body || "{}");
   const pBody = JSON.parse(p.body || "{}");
   const body = {

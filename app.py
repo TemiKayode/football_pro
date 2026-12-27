@@ -3,7 +3,7 @@ app.py — Football Pro: 8-Layer Prediction Engine
 Run:  python app.py   →   http://localhost:5000
 """
 from __future__ import annotations
-import json, os, subprocess, sys, threading, time, logging, traceback
+import json, math, os, subprocess, sys, threading, time, logging, traceback
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -13,7 +13,7 @@ sys.path.insert(0, str(ROOT / "core"))
 from dotenv import load_dotenv
 load_dotenv(ROOT / ".env", override=False)
 
-from flask import Flask, Response, jsonify, render_template, request, stream_with_context
+from flask import Flask, Response, jsonify, request, stream_with_context
 
 logging.basicConfig(level=logging.INFO,
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
@@ -21,7 +21,8 @@ logging.basicConfig(level=logging.INFO,
               logging.FileHandler(ROOT/"football_pro.log", encoding="utf-8")])
 log = logging.getLogger("app")
 
-app = Flask(__name__, template_folder="templates", static_folder="static")
+# public/ is the dashboard Netlify publishes; serve the same files locally.
+app = Flask(__name__, static_folder="public", static_url_path="")
 
 ODDS_KEY   = os.getenv("ODDS_API_KEY","")
 AFL_KEY    = os.getenv("API_FOOTBALL_KEY","")
@@ -44,6 +45,22 @@ def _kelly(prob,odds):
     k=(b*prob-(1-prob))/b
     return round(max(0,BANKROLL*k*KELLY_FRAC),2)
 
+def _claim_run():
+    """Mark the pipeline as running; False if a run is already in progress."""
+    with _lock:
+        if STATE["status"]=="running": return False
+        STATE["status"]="running"; STATE["error"]=None
+        return True
+
+def _num(value):
+    """Parse a finite number, raising ValueError for anything else."""
+    if isinstance(value,bool) or not isinstance(value,(int,float,str)): raise ValueError("not a number")
+    n=float(value)
+    if not math.isfinite(n): raise ValueError("not a finite number")
+    return n
+
+def _bad(msg,code=400): return jsonify({"ok":False,"error":msg}),code
+
 def run_pipeline(push=None):
     def p(msg,lvl="info"):
         log.info(msg)
@@ -64,12 +81,12 @@ def run_pipeline(push=None):
             STATE["credits"]=cr
             p(f"  {len(matches)} matches — {cr} credits remaining")
         else:
-            p("  No ODDS_API_KEY — set it for real-time odds; skipping run.","warn")
-            matches = []
+            raise RuntimeError("No ODDS_API_KEY — set it for real-time odds.")
 
         if not matches:
             p("  No matches — check quota","warn")
             with _lock: STATE["status"]="done"
+            if push: push({"type":"done","picks":0,"matches":0})
             return
 
         if push: push({"type":"match_count","count":len(matches)})
@@ -192,7 +209,7 @@ def run_pipeline(push=None):
 
 
 @app.route("/")
-def index(): return render_template("index.html")
+def index(): return app.send_static_file("index.html")
 
 @app.route("/api/status")
 def api_status():
@@ -209,7 +226,8 @@ def api_matches():
 @app.route("/api/picks")
 def api_picks():
     mkt=request.args.get("market",""); lg=request.args.get("league","")
-    mine=float(request.args.get("min_edge","0") or 0); minc=float(request.args.get("min_conf","0") or 0)
+    try: mine=_num(request.args.get("min_edge") or 0); minc=_num(request.args.get("min_conf") or 0)
+    except ValueError: return _bad("min_edge and min_conf must be numbers.")
     with _lock: data=STATE["picks"]
     if mkt: data=[p for p in data if p["market"]==mkt]
     if lg:  data=[p for p in data if p.get("league")==lg]
@@ -234,9 +252,13 @@ def api_live():
 
 @app.route("/api/kelly")
 def api_kelly():
-    prob=float(request.args.get("prob",0.55)); odds=float(request.args.get("odds",2.0))
-    bank=float(request.args.get("bankroll",BANKROLL)); frac=float(request.args.get("fraction",KELLY_FRAC))
-    b=odds-1; fk=(b*prob-(1-prob))/b if b>0 else 0
+    try:
+        prob=_num(request.args.get("prob") or 0.55); odds=_num(request.args.get("odds") or 2.0)
+        bank=_num(request.args.get("bankroll") or BANKROLL); frac=_num(request.args.get("fraction") or KELLY_FRAC)
+    except ValueError: return _bad("prob, odds, bankroll and fraction must be numbers.")
+    if not (0<=prob<=1 and odds>1 and bank>=0 and frac>=0):
+        return _bad("Need 0 <= prob <= 1, odds > 1, bankroll >= 0 and fraction >= 0.")
+    b=odds-1; fk=(b*prob-(1-prob))/b
     return jsonify({"stake":round(bank*max(0,fk)*frac,2),"full_kelly_pct":round(fk*100,2),"frac_kelly_pct":round(fk*frac*100,2),"ev_pct":round((prob*odds-1)*100,2),"breakeven_pct":round((1/odds)*100,2)})
 
 @app.route("/api/clv")
@@ -255,17 +277,31 @@ def api_clv():
 
 @app.route("/api/clv/update",methods=["POST"])
 def api_clv_update():
-    data=request.json or {}
+    data=request.get_json(silent=True)
+    if not isinstance(data,dict): return _bad("Body must be a JSON object.")
+    bet_id=data.get("bet_id")
+    if not isinstance(bet_id,str) or not bet_id: return _bad("bet_id is required.")
+    if "closing_odds" not in data and "won" not in data: return _bad("Send closing_odds and/or won.")
+    # Validate everything before writing, so a bad request changes nothing.
+    closing=None
+    if "closing_odds" in data:
+        try: closing=_num(data["closing_odds"])
+        except ValueError: return _bad("closing_odds must be a number.")
+        if closing<=1: return _bad("closing_odds must be greater than 1.")
+    if "won" in data and not isinstance(data["won"],bool): return _bad("won must be true or false.")
     try:
-        from clv_tracker import update_closing_odds,update_result
-        if "closing_odds" in data: update_closing_odds(data["bet_id"],float(data["closing_odds"]))
-        if "won" in data: update_result(data["bet_id"],bool(data["won"]))
+        from clv_tracker import _load_bets,update_closing_odds,update_result
+        if bet_id not in _load_bets(): return _bad(f"Bet {bet_id} not found.",404)
+        if closing is not None: update_closing_odds(bet_id,closing)
+        if "won" in data: update_result(bet_id,data["won"])
         return jsonify({"ok":True})
-    except Exception as e: return jsonify({"error":str(e)}),400
+    except Exception as e:
+        log.exception("clv update")
+        return _bad(str(e),500)
 
 @app.route("/api/refresh",methods=["POST"])
 def api_refresh():
-    if STATE.get("status")=="running": return jsonify({"ok":False,"msg":"Already running"}),409
+    if not _claim_run(): return jsonify({"ok":False,"msg":"Already running","error":"Already running"}),409
     threading.Thread(target=run_pipeline,daemon=True).start()
     return jsonify({"ok":True})
 
@@ -315,6 +351,8 @@ def api_refresh_stream():
     import queue; q=queue.Queue()
     def push(msg): q.put(msg)
     def gen():
+        if not _claim_run():
+            yield _sse({"type":"error","msg":"Already running"}); return
         threading.Thread(target=run_pipeline,args=(push,),daemon=True).start()
         while True:
             try:
@@ -326,5 +364,5 @@ def api_refresh_stream():
 
 if __name__=="__main__":
     print(f"\n{'='*58}\n  Football Pro — 8-Layer Engine\n  Odds API: {'✓' if ODDS_KEY else '✗ MISSING'}  |  AFL API: {'✓' if AFL_KEY else '✗ MISSING'}\n  Min Confidence: {MIN_CONF}%  |  http://localhost:5000\n{'='*58}\n")
-    threading.Thread(target=run_pipeline,daemon=True).start()
+    _claim_run(); threading.Thread(target=run_pipeline,daemon=True).start()
     app.run(host="0.0.0.0",port=5000,debug=False,threaded=True)
